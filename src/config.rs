@@ -27,7 +27,8 @@ impl Default for Config {
 }
 
 pub fn config_path() -> PathBuf {
-    let mut path = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let mut path = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    path.push(".config");
     path.push("startcode");
     path.push("config.toml");
     path
