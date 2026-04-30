@@ -224,12 +224,23 @@ pub fn finish_reason_to_anthropic(r: &str) -> &'static str {
 
 /// Parse the raw SSE byte stream from the backend into ChatChunk items.
 /// Yields each parsed chunk; stops at [DONE].
+///
+/// The buffer is kept as raw bytes (not a lossy UTF-8 string) so that
+/// multi-byte characters split across TCP reads — common for Chinese text on
+/// slow connections — are reassembled correctly instead of being mangled
+/// into U+FFFD replacement characters.
 pub fn parse_chat_stream(
     response: reqwest::Response,
 ) -> impl futures::Stream<Item = ChatChunk> {
     async_stream::stream! {
         let mut byte_stream = response.bytes_stream();
-        let mut buffer = String::new();
+        let mut buffer: Vec<u8> = Vec::new();
+
+        /// Scan `buf` for the next "\n\n" terminator. Returns the end position
+        /// of the terminator (exclusive) if found.
+        fn find_delim(buf: &[u8]) -> Option<usize> {
+            buf.windows(2).position(|w| w == b"\n\n").map(|p| p + 2)
+        }
 
         while let Some(chunk) = byte_stream.next().await {
             match chunk {
@@ -238,41 +249,56 @@ pub fn parse_chat_stream(
                     break;
                 }
                 Ok(bytes) => {
-                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    buffer.extend_from_slice(&bytes);
 
-                    loop {
-                        if let Some(pos) = buffer.find("\n\n") {
-                            let message = buffer[..pos].to_string();
-                            buffer.drain(..pos + 2);
+                    while let Some(end) = find_delim(&buffer) {
+                        // message = bytes before "\n\n"; drain including the "\n\n".
+                        let message_bytes = buffer[..end - 2].to_vec();
+                        buffer.drain(..end);
 
-                            for line in message.lines() {
-                                if let Some(data) = line.strip_prefix("data: ") {
-                                    if data.trim() == "[DONE]" {
-                                        return;
-                                    }
-                                    match serde_json::from_str::<ChatChunk>(data) {
-                                        Ok(parsed) => {
-                                            let content_preview = parsed.choices.first()
-                                                .and_then(|c| c.delta.content.as_deref())
-                                                .map(|s| &s[..s.len().min(40)])
-                                                .unwrap_or("");
-                                            let finish = parsed.choices.first()
-                                                .and_then(|c| c.finish_reason.as_deref())
-                                                .unwrap_or("");
-                                            if !content_preview.is_empty() || !finish.is_empty() {
-                                                crate::plog!("[proxy/stream] chunk content={:?} finish={:?}", content_preview, finish);
-                                            }
-                                            yield parsed;
+                        // A full SSE event is on a clean boundary, so UTF-8 must
+                        // parse cleanly here; fall back to lossy only if a
+                        // backend really did send invalid bytes inside an event.
+                        let message = match std::str::from_utf8(&message_bytes) {
+                            Ok(s) => s.to_string(),
+                            Err(_) => {
+                                crate::plog!("[proxy/stream] invalid UTF-8 inside an SSE event, falling back to lossy");
+                                String::from_utf8_lossy(&message_bytes).into_owned()
+                            }
+                        };
+
+                        for line in message.lines() {
+                            if let Some(data) = line.strip_prefix("data: ") {
+                                if data.trim() == "[DONE]" {
+                                    return;
+                                }
+                                match serde_json::from_str::<ChatChunk>(data) {
+                                    Ok(parsed) => {
+                                        let content_preview = parsed.choices.first()
+                                            .and_then(|c| c.delta.content.as_deref())
+                                            .map(|s| {
+                                                // Truncate on a char boundary to avoid panic.
+                                                let end = s.char_indices()
+                                                    .nth(40)
+                                                    .map(|(i, _)| i)
+                                                    .unwrap_or(s.len());
+                                                &s[..end]
+                                            })
+                                            .unwrap_or("");
+                                        let finish = parsed.choices.first()
+                                            .and_then(|c| c.finish_reason.as_deref())
+                                            .unwrap_or("");
+                                        if !content_preview.is_empty() || !finish.is_empty() {
+                                            crate::plog!("[proxy/stream] chunk content={:?} finish={:?}", content_preview, finish);
                                         }
-                                        Err(_) if !data.trim().is_empty() => {
-                                            crate::plog!("[proxy/stream] unparseable chunk: {}", data);
-                                        }
-                                        _ => {}
+                                        yield parsed;
                                     }
+                                    Err(_) if !data.trim().is_empty() => {
+                                        crate::plog!("[proxy/stream] unparseable chunk: {}", data);
+                                    }
+                                    _ => {}
                                 }
                             }
-                        } else {
-                            break;
                         }
                     }
                 }
@@ -282,7 +308,11 @@ pub fn parse_chat_stream(
         // Flush any remaining buffered data that lacked a trailing \n\n
         // (some backends omit the final blank line before closing the connection).
         if !buffer.is_empty() {
-            for line in buffer.lines() {
+            let tail = match std::str::from_utf8(&buffer) {
+                Ok(s) => s.to_string(),
+                Err(_) => String::from_utf8_lossy(&buffer).into_owned(),
+            };
+            for line in tail.lines() {
                 if let Some(data) = line.strip_prefix("data: ") {
                     if data.trim() == "[DONE]" {
                         return;
@@ -339,5 +369,187 @@ pub fn content_to_string(content: &Option<Value>) -> String {
             .collect::<Vec<_>>()
             .join(""),
         Some(other) => other.to_string(),
+    }
+}
+
+// ─── Tests ───────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // ── finish_reason deserializer ──────────────────────────────────────────
+
+    #[test]
+    fn empty_finish_reason_becomes_none() {
+        let chunk: ChunkChoice =
+            serde_json::from_value(json!({"index": 0, "delta": {}, "finish_reason": ""}))
+                .expect("deserialize");
+        assert!(chunk.finish_reason.is_none());
+    }
+
+    #[test]
+    fn null_finish_reason_becomes_none() {
+        let chunk: ChunkChoice =
+            serde_json::from_value(json!({"index": 0, "delta": {}, "finish_reason": null}))
+                .expect("deserialize");
+        assert!(chunk.finish_reason.is_none());
+    }
+
+    #[test]
+    fn real_finish_reason_preserved() {
+        let chunk: ChunkChoice =
+            serde_json::from_value(json!({"index": 0, "delta": {}, "finish_reason": "stop"}))
+                .expect("deserialize");
+        assert_eq!(chunk.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn chunk_accepts_missing_model_field() {
+        let c: ChatChunk = serde_json::from_value(json!({
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "choices": []
+        }))
+        .expect("deserialize chunk without model");
+        assert_eq!(c.model, "");
+    }
+
+    // ── tool_choice conversion ──────────────────────────────────────────────
+
+    #[test]
+    fn anthropic_any_maps_to_required() {
+        let out = anthropic_tool_choice_to_chat(json!({"type": "any"}));
+        assert_eq!(out, json!("required"));
+    }
+
+    #[test]
+    fn anthropic_auto_maps_to_auto_string() {
+        let out = anthropic_tool_choice_to_chat(json!({"type": "auto"}));
+        assert_eq!(out, json!("auto"));
+    }
+
+    #[test]
+    fn anthropic_specific_tool_maps_to_function_object() {
+        let out = anthropic_tool_choice_to_chat(json!({"type": "tool", "name": "search"}));
+        assert_eq!(
+            out,
+            json!({"type": "function", "function": {"name": "search"}})
+        );
+    }
+
+    #[test]
+    fn anthropic_string_any_maps_to_required() {
+        let out = anthropic_tool_choice_to_chat(json!("any"));
+        assert_eq!(out, json!("required"));
+    }
+
+    #[test]
+    fn responses_string_passthrough() {
+        let out = responses_tool_choice_to_chat(json!("auto"));
+        assert_eq!(out, json!("auto"));
+    }
+
+    #[test]
+    fn responses_named_tool_maps_to_function_object() {
+        let out = responses_tool_choice_to_chat(json!({"type": "function", "name": "search"}));
+        assert_eq!(
+            out,
+            json!({"type": "function", "function": {"name": "search"}})
+        );
+    }
+
+    // ── finish_reason_to_anthropic ──────────────────────────────────────────
+
+    #[test]
+    fn finish_reason_mapping_is_stable() {
+        assert_eq!(finish_reason_to_anthropic("stop"), "end_turn");
+        assert_eq!(finish_reason_to_anthropic("length"), "max_tokens");
+        assert_eq!(finish_reason_to_anthropic("tool_calls"), "tool_use");
+        assert_eq!(finish_reason_to_anthropic("tool_use"), "tool_use");
+        assert_eq!(finish_reason_to_anthropic("content_filter"), "stop_sequence");
+        assert_eq!(finish_reason_to_anthropic("unknown"), "end_turn");
+    }
+
+    // ── content normalization ───────────────────────────────────────────────
+
+    #[test]
+    fn normalize_input_text_parts_to_plain_text() {
+        let input = json!([
+            {"type": "input_text", "text": "hello"},
+            {"type": "output_text", "text": "world"}
+        ]);
+        let out = normalize_content_parts(input);
+        assert_eq!(
+            out,
+            json!([
+                {"type": "text", "text": "hello"},
+                {"type": "text", "text": "world"}
+            ])
+        );
+    }
+
+    #[test]
+    fn content_to_string_joins_text_parts_and_ignores_others() {
+        let v = json!([
+            {"type": "text", "text": "a"},
+            {"type": "image_url", "image_url": {"url": "x"}},
+            {"type": "text", "text": "b"}
+        ]);
+        assert_eq!(content_to_string(&Some(v)), "ab");
+    }
+
+    #[test]
+    fn content_to_string_handles_plain_string() {
+        assert_eq!(
+            content_to_string(&Some(Value::String("hi".into()))),
+            "hi"
+        );
+    }
+
+    // ── SSE stream parser helpers ────────────────────────────────────────────
+
+    // We can't easily feed parse_chat_stream a fake reqwest::Response, but the
+    // byte-level delimiter scan is the risky part (P1-a fix), so verify the
+    // helper logic that `parse_chat_stream` uses internally: splitting on
+    // "\n\n" in a Vec<u8> buffer and decoding each chunk as UTF-8.
+    //
+    // This mirrors the `find_delim` closure in parse_chat_stream to catch any
+    // regressions in the delimiter semantics.
+    fn find_delim(buf: &[u8]) -> Option<usize> {
+        buf.windows(2).position(|w| w == b"\n\n").map(|p| p + 2)
+    }
+
+    #[test]
+    fn sse_delimiter_splits_on_double_newline() {
+        let buf = b"data: a\n\ndata: b\n\n";
+        let end = find_delim(buf).expect("first delim");
+        assert_eq!(&buf[..end - 2], b"data: a");
+        let rest = &buf[end..];
+        let end2 = find_delim(rest).expect("second delim");
+        assert_eq!(&rest[..end2 - 2], b"data: b");
+    }
+
+    #[test]
+    fn sse_delimiter_absent_when_incomplete() {
+        assert!(find_delim(b"data: unterminated\n").is_none());
+    }
+
+    #[test]
+    fn utf8_reassembles_after_split_on_multibyte_boundary() {
+        // "中" encoded as E4 B8 AD — simulate a TCP split mid-character.
+        let full = "data: 中\n\n".as_bytes();
+        let mid = full.iter().position(|b| *b == 0xB8).unwrap() + 1;
+        let (left, right) = full.split_at(mid);
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(left);
+        // No full delim yet.
+        assert!(find_delim(&buf).is_none());
+        buf.extend_from_slice(right);
+        let end = find_delim(&buf).expect("complete delim");
+        let msg = std::str::from_utf8(&buf[..end - 2]).expect("valid utf8 on boundary");
+        assert_eq!(msg, "data: 中");
     }
 }

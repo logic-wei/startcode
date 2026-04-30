@@ -34,11 +34,11 @@ pub fn log_msg(msg: &str) {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    if let Ok(mut guard) = LOG_FILE.lock() {
-        if let Some(ref mut file) = *guard {
-            let _ = writeln!(file, "[{ts}] {msg}");
-            let _ = file.flush();
-        }
+    if let Ok(mut guard) = LOG_FILE.lock()
+        && let Some(ref mut file) = *guard
+    {
+        let _ = writeln!(file, "[{ts}] {msg}");
+        let _ = file.flush();
     }
 }
 

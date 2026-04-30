@@ -62,19 +62,45 @@ pub struct AnthropicTool {
 /// Handler for POST /v1/messages/count_tokens.
 /// The claude CLI calls this (often many in parallel) for the `context` command.
 /// We cannot forward to the backend because concurrent real API calls trigger
-/// rate limiting that cascades to actual chat requests.  Instead we count
-/// tokens locally: each Unicode scalar counts as 1 token (good approximation
-/// for CJK), and ASCII words are split on whitespace (~1.3 chars/token).
+/// rate limiting that cascades to actual chat requests. Instead we count
+/// tokens locally with a two-track heuristic that keeps the estimate sane for
+/// both CJK and ASCII content:
+///
+/// - non-ASCII chars (CJK etc.)  → 1 token per Unicode scalar
+/// - ASCII chars (English/JSON)  → 1 token per 4 bytes (OpenAI/Anthropic
+///   tokenizers average roughly this for English text)
+///
+/// The two are summed; structural JSON keys are excluded on purpose and a
+/// minimum of 1 is returned so a call never reports zero.
 pub async fn count_tokens(
     State(_state): State<AppState>,
     Json(req): Json<AnthropicRequest>,
 ) -> Response {
-    fn char_count(v: &Value) -> u32 {
+    /// Walks the JSON value tree, accumulating (ascii_bytes, non_ascii_chars)
+    /// from every string *value* encountered (object keys are skipped because
+    /// they are our own wire-protocol scaffolding, not user content).
+    fn accumulate(v: &Value, ascii_bytes: &mut u32, non_ascii_chars: &mut u32) {
         match v {
-            Value::String(s) => s.chars().count() as u32,
-            Value::Array(arr) => arr.iter().map(char_count).sum(),
-            Value::Object(obj) => obj.values().map(char_count).sum(),
-            _ => 0,
+            Value::String(s) => {
+                for ch in s.chars() {
+                    if ch.is_ascii() {
+                        *ascii_bytes += 1;
+                    } else {
+                        *non_ascii_chars += 1;
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    accumulate(item, ascii_bytes, non_ascii_chars);
+                }
+            }
+            Value::Object(obj) => {
+                for value in obj.values() {
+                    accumulate(value, ascii_bytes, non_ascii_chars);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -83,8 +109,18 @@ pub async fn count_tokens(
         "messages": req.messages.iter().map(|m| json!({"role": m.role, "content": m.content})).collect::<Vec<_>>(),
         "tools": req.tools.as_ref().map(|t| json!(t.iter().map(|tool| json!({"name": tool.name, "description": tool.description, "input_schema": tool.input_schema})).collect::<Vec<_>>())),
     });
-    let input_tokens = (char_count(&body) / 4).max(1);
-    crate::plog!("[proxy/claude] count_tokens local={}", input_tokens);
+
+    let mut ascii_bytes: u32 = 0;
+    let mut non_ascii_chars: u32 = 0;
+    accumulate(&body, &mut ascii_bytes, &mut non_ascii_chars);
+
+    let input_tokens = (ascii_bytes / 4 + non_ascii_chars).max(1);
+    crate::plog!(
+        "[proxy/claude] count_tokens local={} (ascii_bytes={}, non_ascii_chars={})",
+        input_tokens,
+        ascii_bytes,
+        non_ascii_chars
+    );
     Json(json!({ "input_tokens": input_tokens })).into_response()
 }
 
@@ -200,6 +236,7 @@ struct ToolBlockState {
     tool_use_id: String,
     name: String,
     started: bool,
+    closed: bool,
     block_index: u32,
 }
 
@@ -209,6 +246,7 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
     let stream = async_stream::stream! {
         // State
         let mut text_block_started = false;
+        let mut text_block_closed = false;
         let mut current_block_index: u32 = 0;
         // tool_call index → block state
         let mut tool_states: Vec<ToolBlockState> = Vec::new();
@@ -244,28 +282,28 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
             };
 
             // ── Text delta ───────────────────────────────────────────────────
-            if let Some(ref content) = choice.delta.content {
-                if !content.is_empty() {
-                    if !text_block_started {
-                        text_block_started = true;
-                        current_block_index = next_block_index;
-                        next_block_index += 1;
+            if let Some(ref content) = choice.delta.content
+                && !content.is_empty()
+            {
+                if !text_block_started {
+                    text_block_started = true;
+                    current_block_index = next_block_index;
+                    next_block_index += 1;
 
-                        let block_start = json!({
-                            "type": "content_block_start",
-                            "index": current_block_index,
-                            "content_block": {"type": "text", "text": ""}
-                        });
-                        yield Ok(Event::default().event("content_block_start").data(block_start.to_string()));
-                    }
-
-                    let delta = json!({
-                        "type": "content_block_delta",
+                    let block_start = json!({
+                        "type": "content_block_start",
                         "index": current_block_index,
-                        "delta": {"type": "text_delta", "text": content}
+                        "content_block": {"type": "text", "text": ""}
                     });
-                    yield Ok(Event::default().event("content_block_delta").data(delta.to_string()));
+                    yield Ok(Event::default().event("content_block_start").data(block_start.to_string()));
                 }
+
+                let delta = json!({
+                    "type": "content_block_delta",
+                    "index": current_block_index,
+                    "delta": {"type": "text_delta", "text": content}
+                });
+                yield Ok(Event::default().event("content_block_delta").data(delta.to_string()));
             }
 
             // ── Tool call deltas ─────────────────────────────────────────────
@@ -284,6 +322,7 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
                             tool_use_id: String::new(),
                             name: String::new(),
                             started: false,
+                            closed: false,
                             block_index: 0,
                         });
                     }
@@ -301,21 +340,38 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
                         && !tool_states[idx].tool_use_id.is_empty()
                         && !tool_states[idx].name.is_empty()
                     {
-                        // Close text block if it was the only content so far.
-                        if text_block_started && tool_states.iter().all(|t| !t.started) {
+                        // Anthropic requires content blocks to be serialized one at a
+                        // time. Before opening this new tool_use block, close the text
+                        // block (if any) and every previously-opened tool_use block
+                        // that is still open. Chat Completion tool_calls can be
+                        // multiplexed across indices, so there can legitimately be
+                        // multiple still-open blocks at this point.
+                        if text_block_started && !text_block_closed {
                             let stop = json!({"type": "content_block_stop", "index": current_block_index});
                             yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
+                            text_block_closed = true;
                         }
 
-                        // Close the previously-opened tool_use block.
-                        if let Some(prev) = tool_states.iter().find(|t| t.started) {
-                            let stop = json!({"type": "content_block_stop", "index": prev.block_index});
+                        // Collect block_indexes to close first to sidestep the borrow.
+                        let to_close: Vec<u32> = tool_states
+                            .iter()
+                            .filter(|t| t.started && !t.closed)
+                            .map(|t| t.block_index)
+                            .collect();
+                        for bi in to_close {
+                            let stop = json!({"type": "content_block_stop", "index": bi});
                             yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
+                        }
+                        for t in tool_states.iter_mut() {
+                            if t.started && !t.closed {
+                                t.closed = true;
+                            }
                         }
 
                         tool_states[idx].block_index = next_block_index;
                         next_block_index += 1;
                         tool_states[idx].started = true;
+                        tool_states[idx].closed = false;
 
                         let block_start = json!({
                             "type": "content_block_start",
@@ -331,7 +387,10 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
                     }
 
                     // Emit args delta.
-                    if tool_states[idx].started && !delta_args.is_empty() {
+                    if tool_states[idx].started
+                        && !tool_states[idx].closed
+                        && !delta_args.is_empty()
+                    {
                         let block_idx = tool_states[idx].block_index;
                         let delta = json!({
                             "type": "content_block_delta",
@@ -348,17 +407,28 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
                 finished = true;
                 let stop_reason = finish_reason_to_anthropic(finish);
 
-                // Close text block if it's the only content and still open.
-                if text_block_started && tool_states.iter().all(|t| !t.started) {
+                // Close any still-open blocks: the text block (if the backend never
+                // emitted any tool_calls) and every started-but-not-yet-closed
+                // tool_use block.
+                if text_block_started && !text_block_closed {
                     let stop = json!({"type": "content_block_stop", "index": current_block_index});
                     yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
+                    text_block_closed = true;
                 }
 
-                // Close the last open tool_use block (only one can be open at a time
-                // thanks to the close-previous-on-start logic above).
-                if let Some(t) = tool_states.iter().find(|t| t.started) {
-                    let stop = json!({"type": "content_block_stop", "index": t.block_index});
+                let to_close: Vec<u32> = tool_states
+                    .iter()
+                    .filter(|t| t.started && !t.closed)
+                    .map(|t| t.block_index)
+                    .collect();
+                for bi in to_close {
+                    let stop = json!({"type": "content_block_stop", "index": bi});
                     yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
+                }
+                for t in tool_states.iter_mut() {
+                    if t.started && !t.closed {
+                        t.closed = true;
+                    }
                 }
 
                 let output_tokens = chunk.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
@@ -384,12 +454,17 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
         // content blocks so the client isn't left waiting forever.
         if !finished {
             crate::plog!("[proxy/claude] stream ended without finish_reason — sending cleanup events");
-            if text_block_started && tool_states.iter().all(|t| !t.started) {
+            if text_block_started && !text_block_closed {
                 let stop = json!({"type": "content_block_stop", "index": current_block_index});
                 yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
             }
-            if let Some(t) = tool_states.iter().find(|t| t.started) {
-                let stop = json!({"type": "content_block_stop", "index": t.block_index});
+            let to_close: Vec<u32> = tool_states
+                .iter()
+                .filter(|t| t.started && !t.closed)
+                .map(|t| t.block_index)
+                .collect();
+            for bi in to_close {
+                let stop = json!({"type": "content_block_stop", "index": bi});
                 yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
             }
             let msg_delta = json!({
@@ -656,4 +731,270 @@ fn error_response(msg: String) -> Response {
         Json(json!({"type": "error", "error": {"type": "proxy_error", "message": msg}})),
     )
         .into_response()
+}
+
+// ─── Tests ───────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::convert::{ChatChoice, ChatUsage};
+
+    // ── anthropic_message_to_chat ───────────────────────────────────────────
+
+    #[test]
+    fn string_content_flows_through_unchanged() {
+        let msg = AnthropicMessage {
+            role: "user".into(),
+            content: Value::String("hi".into()),
+        };
+        let out = anthropic_message_to_chat(msg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].role, "user");
+        assert_eq!(out[0].content, Some(Value::String("hi".into())));
+    }
+
+    #[test]
+    fn user_text_blocks_are_joined() {
+        let msg = AnthropicMessage {
+            role: "user".into(),
+            content: json!([
+                {"type": "text", "text": "part1 "},
+                {"type": "text", "text": "part2"}
+            ]),
+        };
+        let out = anthropic_message_to_chat(msg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].content, Some(Value::String("part1 part2".into())));
+    }
+
+    #[test]
+    fn tool_result_becomes_tool_role_with_call_id() {
+        let msg = AnthropicMessage {
+            role: "user".into(),
+            content: json!([{
+                "type": "tool_result",
+                "tool_use_id": "call_abc",
+                "content": "the answer is 42"
+            }]),
+        };
+        let out = anthropic_message_to_chat(msg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].role, "tool");
+        assert_eq!(out[0].tool_call_id.as_deref(), Some("call_abc"));
+        assert_eq!(
+            out[0].content,
+            Some(Value::String("the answer is 42".into()))
+        );
+    }
+
+    #[test]
+    fn tool_result_with_text_prelude_produces_user_then_tool() {
+        let msg = AnthropicMessage {
+            role: "user".into(),
+            content: json!([
+                {"type": "text", "text": "fyi"},
+                {"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}
+            ]),
+        };
+        let out = anthropic_message_to_chat(msg);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].role, "user");
+        assert_eq!(out[0].content, Some(Value::String("fyi".into())));
+        assert_eq!(out[1].role, "tool");
+        assert_eq!(out[1].tool_call_id.as_deref(), Some("call_1"));
+    }
+
+    #[test]
+    fn assistant_tool_use_becomes_tool_calls_on_assistant() {
+        let msg = AnthropicMessage {
+            role: "assistant".into(),
+            content: json!([
+                {"type": "text", "text": "let me check"},
+                {"type": "tool_use", "id": "call_1", "name": "search", "input": {"q": "rust"}}
+            ]),
+        };
+        let out = anthropic_message_to_chat(msg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].role, "assistant");
+        assert_eq!(out[0].content, Some(Value::String("let me check".into())));
+        let calls = out[0].tool_calls.as_ref().expect("tool_calls present");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].function.name, "search");
+        // `input` is serialized back to a JSON string for Chat Completion.
+        let parsed: Value =
+            serde_json::from_str(&calls[0].function.arguments).expect("valid json");
+        assert_eq!(parsed, json!({"q": "rust"}));
+    }
+
+    // ── to_chat_request ──────────────────────────────────────────────────────
+
+    fn mk_req(
+        system: Option<Value>,
+        messages: Vec<AnthropicMessage>,
+        stop_sequences: Option<Vec<String>>,
+    ) -> AnthropicRequest {
+        AnthropicRequest {
+            model: "claude-src".into(),
+            messages,
+            system,
+            max_tokens: Some(64),
+            temperature: Some(0.3),
+            top_p: None,
+            top_k: None,
+            stream: Some(false),
+            tools: None,
+            tool_choice: None,
+            stop_sequences,
+        }
+    }
+
+    #[test]
+    fn system_string_becomes_system_message() {
+        let req = mk_req(
+            Some(Value::String("you are helpful".into())),
+            vec![AnthropicMessage {
+                role: "user".into(),
+                content: Value::String("hi".into()),
+            }],
+            None,
+        );
+        let chat = to_chat_request("backend", req, false);
+        assert_eq!(chat.model, "backend");
+        assert_eq!(chat.messages.len(), 2);
+        assert_eq!(chat.messages[0].role, "system");
+        assert_eq!(
+            chat.messages[0].content,
+            Some(Value::String("you are helpful".into()))
+        );
+    }
+
+    #[test]
+    fn system_content_blocks_are_joined_with_newline() {
+        let req = mk_req(
+            Some(json!([
+                {"type": "text", "text": "line1"},
+                {"type": "text", "text": "line2"}
+            ])),
+            vec![],
+            None,
+        );
+        let chat = to_chat_request("backend", req, false);
+        assert_eq!(
+            chat.messages[0].content,
+            Some(Value::String("line1\nline2".into()))
+        );
+    }
+
+    #[test]
+    fn stop_sequences_forwarded_as_stop() {
+        let req = mk_req(
+            None,
+            vec![AnthropicMessage {
+                role: "user".into(),
+                content: Value::String("hi".into()),
+            }],
+            Some(vec!["END".into(), "STOP".into()]),
+        );
+        let chat = to_chat_request("backend", req, false);
+        assert_eq!(
+            chat.stop,
+            Some(json!(["END", "STOP"]))
+        );
+    }
+
+    #[test]
+    fn empty_stop_sequences_are_dropped() {
+        let req = mk_req(
+            None,
+            vec![AnthropicMessage {
+                role: "user".into(),
+                content: Value::String("hi".into()),
+            }],
+            Some(vec![]),
+        );
+        let chat = to_chat_request("backend", req, false);
+        assert!(chat.stop.is_none());
+    }
+
+    // ── chat_to_anthropic ────────────────────────────────────────────────────
+
+    fn mk_chat_response(text: &str, finish: &str) -> ChatResponse {
+        ChatResponse {
+            id: "chatcmpl-x".into(),
+            object: "chat.completion".into(),
+            created: 1_700_000_000,
+            model: "backend".into(),
+            choices: vec![ChatChoice {
+                index: 0,
+                message: ChatMessage {
+                    role: "assistant".into(),
+                    content: Some(Value::String(text.into())),
+                    ..Default::default()
+                },
+                finish_reason: Some(finish.into()),
+            }],
+            usage: ChatUsage {
+                prompt_tokens: 7,
+                completion_tokens: 2,
+                total_tokens: 9,
+            },
+        }
+    }
+
+    #[test]
+    fn chat_to_anthropic_maps_length_to_max_tokens() {
+        let v = chat_to_anthropic(&mk_chat_response("tr", "length"), "m");
+        assert_eq!(v["stop_reason"], "max_tokens");
+        assert_eq!(v["usage"]["input_tokens"], 7);
+        assert_eq!(v["usage"]["output_tokens"], 2);
+    }
+
+    #[test]
+    fn chat_to_anthropic_text_block_present_when_nonempty() {
+        let v = chat_to_anthropic(&mk_chat_response("hello", "stop"), "m");
+        let blocks = v["content"].as_array().expect("content array");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "hello");
+    }
+
+    #[test]
+    fn chat_to_anthropic_tool_calls_become_tool_use_blocks_with_parsed_input() {
+        let mut chat = mk_chat_response("", "tool_calls");
+        chat.choices[0].message.tool_calls = Some(vec![ToolCall {
+            id: "call_1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "search".into(),
+                arguments: "{\"q\":\"rust\"}".into(),
+            },
+        }]);
+        let v = chat_to_anthropic(&chat, "m");
+        let blocks = v["content"].as_array().expect("content array");
+        // Empty text → no text block, only tool_use.
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "tool_use");
+        assert_eq!(blocks[0]["id"], "call_1");
+        assert_eq!(blocks[0]["name"], "search");
+        assert_eq!(blocks[0]["input"], json!({"q": "rust"}));
+        assert_eq!(v["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn chat_to_anthropic_invalid_tool_arguments_yield_empty_object() {
+        let mut chat = mk_chat_response("", "tool_calls");
+        chat.choices[0].message.tool_calls = Some(vec![ToolCall {
+            id: "call_2".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "noop".into(),
+                arguments: "not-json-at-all".into(),
+            },
+        }]);
+        let v = chat_to_anthropic(&chat, "m");
+        let blocks = v["content"].as_array().expect("content array");
+        assert_eq!(blocks[0]["input"], json!({}));
+    }
 }
