@@ -129,4 +129,4 @@ Any OpenAI Chat Completion-compatible API, including:
 
 ### Compatibility Notes
 
-- **`claude context` command** — The `context` command in the Claude CLI displays context-window token usage. It calls `/v1/messages/count_tokens` many times in parallel. `startcode` handles this locally (total characters ÷ 4) rather than forwarding to the backend, avoiding rate limiting on the real API. The count is an approximation.
+- **`claude context` command** — The `context` command in the Claude CLI displays context-window token usage. It calls `/v1/messages/count_tokens` many times in parallel. `startcode` handles this locally rather than forwarding to the backend, avoiding rate limiting on the real API. The count is a CJK-friendly approximation: ASCII chars ÷ 4 + non-ASCII chars × 1.

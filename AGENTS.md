@@ -11,7 +11,7 @@ cargo run -- claude                # run directly
 ./target/debug/startcode --help
 ```
 
-No tests exist yet. Lint: `cargo clippy`.
+Run tests with `cargo test` (unit tests live in `#[cfg(test)] mod tests` inside each proxy module). Lint: `cargo clippy`.
 
 ## Architecture
 
@@ -75,11 +75,12 @@ clauде uses standard environment variables:
 
 ## Known backend quirks (already handled)
 
-- `POST /v1/messages/count_tokens` (used by claude's `context` command) is handled locally — token count is estimated as total character count ÷ 4. Forwarding to the backend is not viable because claude issues many parallel count requests which triggers rate limiting on the real API.
+- `POST /v1/messages/count_tokens` (used by claude's `context` command) is handled locally — token count is estimated with a two-track heuristic: ASCII chars ÷ 4 + non-ASCII chars × 1 (CJK approximates to ~1 token per scalar). Forwarding to the backend is not viable because claude issues many parallel count requests which triggers rate limiting on the real API.
 - Some backends omit `model` in streaming chunks → `ChatChunk.model` has `#[serde(default)]`
 - Some backends send `"finish_reason": ""` instead of `null` → custom deserializer in `convert.rs` maps `""` → `None`
 - Some backends omit the trailing `\n\n` on the last SSE chunk → `parse_chat_stream()` flushes the buffer after the byte stream closes
 - Some backends include `reasoning_content` in delta → accepted and silently ignored
+- TCP can split a multi-byte UTF-8 character (e.g. Chinese text) across reads → `parse_chat_stream()` buffers raw bytes and only decodes UTF-8 on complete `\n\n`-delimited SSE events, avoiding replacement-character corruption
 
 ## Adding a new client
 
