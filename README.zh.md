@@ -113,3 +113,7 @@ tail -f ~/.config/startcode/logs/proxy-<pid>.log
 | LM Studio（本地） | `http://localhost:1234/v1` |
 | Azure OpenAI | `https://<resource>.openai.azure.com/openai/deployments/<deployment>` |
 | 任意 OpenAI 兼容代理 | 自定义地址 |
+
+## 兼容性说明
+
+- **`claude context` 命令** — Claude CLI 的 `context` 命令用于显示上下文窗口的 token 用量。它会并发调用多次 `/v1/messages/count_tokens`。`startcode` 在本地处理此接口（总字符数 ÷ 4），不转发给后端，从而避免触发 API 限流。计数结果为近似值。

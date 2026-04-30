@@ -55,6 +55,7 @@ pub async fn start(config: Config) -> Result<u16> {
         .route("/responses", post(codex::handle))
         // claude (Anthropic Messages API)
         .route("/v1/messages", post(claude::handle))
+        .route("/v1/messages/count_tokens", post(claude::count_tokens))
         .fallback(handle_not_found)
         .with_state(state)
         .layer(middleware::from_fn(log_request));

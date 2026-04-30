@@ -126,3 +126,7 @@ Any OpenAI Chat Completion-compatible API, including:
 | LM Studio | `http://localhost:1234/v1` |
 | Azure OpenAI | `https://<resource>.openai.azure.com/openai/deployments/<deployment>` |
 | Any OpenAI-compatible proxy | custom URL |
+
+### Compatibility Notes
+
+- **`claude context` command** — The `context` command in the Claude CLI displays context-window token usage. It calls `/v1/messages/count_tokens` many times in parallel. `startcode` handles this locally (total characters ÷ 4) rather than forwarding to the backend, avoiding rate limiting on the real API. The count is an approximation.

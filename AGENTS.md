@@ -32,7 +32,7 @@ startcode [--log] <client> [args]
 | `src/logger.rs` | File logger → `~/.config/startcode/logs/proxy-<pid>.log`; only active when `--log` is passed; use `plog!()` macro |
 | `src/tui.rs` | ratatui first-run config form |
 | `src/launcher.rs` | Spawns client subprocess with protocol-specific env vars |
-| `src/proxy/mod.rs` | axum router; `POST /v1/responses` and `POST /responses` (codex), `POST /v1/messages` (claude), `ANY /` (health) |
+| `src/proxy/mod.rs` | axum router; `POST /v1/responses` and `POST /responses` (codex), `POST /v1/messages` and `POST /v1/messages/count_tokens` (claude), `ANY /` (health) |
 | `src/proxy/convert.rs` | Shared Chat Completion types + `parse_chat_stream()` SSE parser |
 | `src/proxy/codex.rs` | Responses API ↔ Chat Completion conversion (non-streaming + SSE) |
 | `src/proxy/claude.rs` | Anthropic Messages API ↔ Chat Completion conversion (non-streaming + SSE) |
@@ -75,6 +75,7 @@ clauде uses standard environment variables:
 
 ## Known backend quirks (already handled)
 
+- `POST /v1/messages/count_tokens` (used by claude's `context` command) is handled locally — token count is estimated as total character count ÷ 4. Forwarding to the backend is not viable because claude issues many parallel count requests which triggers rate limiting on the real API.
 - Some backends omit `model` in streaming chunks → `ChatChunk.model` has `#[serde(default)]`
 - Some backends send `"finish_reason": ""` instead of `null` → custom deserializer in `convert.rs` maps `""` → `None`
 - Some backends omit the trailing `\n\n` on the last SSE chunk → `parse_chat_stream()` flushes the buffer after the byte stream closes

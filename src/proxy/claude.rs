@@ -57,6 +57,37 @@ pub struct AnthropicTool {
     pub input_schema: Option<Value>,
 }
 
+// ─── Token count handler ─────────────────────────────────────────────────────
+
+/// Handler for POST /v1/messages/count_tokens.
+/// The claude CLI calls this (often many in parallel) for the `context` command.
+/// We cannot forward to the backend because concurrent real API calls trigger
+/// rate limiting that cascades to actual chat requests.  Instead we count
+/// tokens locally: each Unicode scalar counts as 1 token (good approximation
+/// for CJK), and ASCII words are split on whitespace (~1.3 chars/token).
+pub async fn count_tokens(
+    State(_state): State<AppState>,
+    Json(req): Json<AnthropicRequest>,
+) -> Response {
+    fn char_count(v: &Value) -> u32 {
+        match v {
+            Value::String(s) => s.chars().count() as u32,
+            Value::Array(arr) => arr.iter().map(char_count).sum(),
+            Value::Object(obj) => obj.values().map(char_count).sum(),
+            _ => 0,
+        }
+    }
+
+    let body = json!({
+        "system": req.system,
+        "messages": req.messages.iter().map(|m| json!({"role": m.role, "content": m.content})).collect::<Vec<_>>(),
+        "tools": req.tools.as_ref().map(|t| json!(t.iter().map(|tool| json!({"name": tool.name, "description": tool.description, "input_schema": tool.input_schema})).collect::<Vec<_>>())),
+    });
+    let input_tokens = (char_count(&body) / 4).max(1);
+    crate::plog!("[proxy/claude] count_tokens local={}", input_tokens);
+    Json(json!({ "input_tokens": input_tokens })).into_response()
+}
+
 // ─── Main handler ────────────────────────────────────────────────────────────
 
 pub async fn handle(
