@@ -14,6 +14,10 @@ use clap::{Parser, Subcommand};
     version
 )]
 struct Cli {
+    /// Enable proxy request/response logging (written to ~/.config/startcode/proxy-<pid>.log)
+    #[arg(long, short = 'l', global = true)]
+    log: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -52,14 +56,14 @@ async fn main() -> Result<()> {
             }
         }
 
-        Command::Codex { args } => run_client("codex", &args).await?,
-        Command::Claude { args } => run_client("claude", &args).await?,
+        Command::Codex { args } => run_client("codex", &args, cli.log).await?,
+        Command::Claude { args } => run_client("claude", &args, cli.log).await?,
     }
 
     Ok(())
 }
 
-async fn run_client(client: &str, extra_args: &[String]) -> Result<()> {
+async fn run_client(client: &str, extra_args: &[String], log: bool) -> Result<()> {
     // Load or initialise config
     let cfg = match config::load()? {
         Some(c) if !c.backend.api_key.is_empty() => c,
@@ -76,8 +80,10 @@ async fn run_client(client: &str, extra_args: &[String]) -> Result<()> {
     };
 
     // Start proxy
-    let log_path = logger::init();
-    eprintln!("[startcode] Log: {}", log_path.display());
+    if log {
+        let log_path = logger::init();
+        eprintln!("[startcode] Log: {}", log_path.display());
+    }
     let port = proxy::start(cfg.clone()).await.context("Failed to start proxy server")?;
     eprintln!("[startcode] Proxy listening on 127.0.0.1:{port} → {client}");
 

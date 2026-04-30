@@ -13,8 +13,9 @@ pub fn init() -> PathBuf {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
+    path.push("logs");
     let _ = std::fs::create_dir_all(&path);
-    path.push("proxy.log");
+    path.push(format!("proxy-{}.log", std::process::id()));
 
     match OpenOptions::new().create(true).append(true).open(&path) {
         Ok(file) => {
