@@ -195,18 +195,25 @@ fn chat_to_anthropic(chat: &ChatResponse, model: &str) -> Value {
 
 // ─── Streaming ───────────────────────────────────────────────────────────────
 
+/// Tracks the state of a single tool_use block during streaming.
+struct ToolBlockState {
+    tool_use_id: String,
+    name: String,
+    started: bool,
+    block_index: u32,
+}
+
 async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());
 
     let stream = async_stream::stream! {
         // State
         let mut text_block_started = false;
-        let mut accumulated_text = String::new();
         let mut current_block_index: u32 = 0;
-
-        // tool_calls: index → (tool_use_id, name, accumulated_json, started, block_index)
-        let mut tool_states: Vec<(String, String, String, bool, u32)> = Vec::new();
+        // tool_call index → block state
+        let mut tool_states: Vec<ToolBlockState> = Vec::new();
         let mut finished = false;
+        let mut next_block_index: u32 = 0;
 
         // ── message_start ────────────────────────────────────────────────────
         let start_event = json!({
@@ -219,15 +226,12 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
                 "model": model,
                 "stop_reason": null,
                 "stop_sequence": null,
-                "usage": {"input_tokens": 0, "output_tokens": 1}
+                "usage": {"input_tokens": 0, "output_tokens": 0}
             }
         });
         yield Ok::<Event, Infallible>(
             Event::default().event("message_start").data(start_event.to_string())
         );
-
-        // ── ping ─────────────────────────────────────────────────────────────
-        yield Ok(Event::default().event("ping").data(r#"{"type":"ping"}"#));
 
         // Stream chunks
         let chunk_stream = parse_chat_stream(resp);
@@ -244,7 +248,8 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
                 if !content.is_empty() {
                     if !text_block_started {
                         text_block_started = true;
-                        current_block_index = 0;
+                        current_block_index = next_block_index;
+                        next_block_index += 1;
 
                         let block_start = json!({
                             "type": "content_block_start",
@@ -254,7 +259,6 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
                         yield Ok(Event::default().event("content_block_start").data(block_start.to_string()));
                     }
 
-                    accumulated_text.push_str(content);
                     let delta = json!({
                         "type": "content_block_delta",
                         "index": current_block_index,
@@ -269,62 +273,72 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
                 for tc in tc_deltas {
                     let idx = tc.index as usize;
 
+                    // Extract data from this delta up front.
+                    let delta_id = tc.id.clone().unwrap_or_default();
+                    let delta_name = tc.function.as_ref().and_then(|f| f.name.clone()).unwrap_or_default();
+                    let delta_args = tc.function.as_ref().and_then(|f| f.arguments.clone()).unwrap_or_default();
+
+                    // Ensure slot exists.
                     while tool_states.len() <= idx {
-                        tool_states.push((String::new(), String::new(), String::new(), false, 0));
+                        tool_states.push(ToolBlockState {
+                            tool_use_id: String::new(),
+                            name: String::new(),
+                            started: false,
+                            block_index: 0,
+                        });
                     }
 
-                    let (ref mut tool_use_id, ref mut name, ref mut json_acc, ref mut started, ref mut block_idx) =
-                        tool_states[idx];
-
-                    if let Some(ref id) = tc.id {
-                        *tool_use_id = id.clone();
+                    // Fill in metadata if present in this delta.
+                    if !delta_id.is_empty() {
+                        tool_states[idx].tool_use_id = delta_id.clone();
                     }
-                    if let Some(ref f) = tc.function {
-                        if let Some(ref n) = f.name {
-                            *name = n.clone();
-                        }
-                        if let Some(ref a) = f.arguments {
-                            json_acc.push_str(a);
-                        }
+                    if !delta_name.is_empty() {
+                        tool_states[idx].name = delta_name.clone();
                     }
 
-                    if !*started && !tool_use_id.is_empty() && !name.is_empty() {
-                        *started = true;
-                        // Close text block if open
-                        if text_block_started {
-                            let stop = json!({"type": "content_block_stop", "index": 0u32});
+                    // First time we have both id and name → start the block.
+                    if !tool_states[idx].started
+                        && !tool_states[idx].tool_use_id.is_empty()
+                        && !tool_states[idx].name.is_empty()
+                    {
+                        // Close text block if it was the only content so far.
+                        if text_block_started && tool_states.iter().all(|t| !t.started) {
+                            let stop = json!({"type": "content_block_stop", "index": current_block_index});
                             yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
                         }
 
-                        let next_idx = if text_block_started { idx as u32 + 1 } else { idx as u32 };
-                        *block_idx = next_idx;
+                        // Close the previously-opened tool_use block.
+                        if let Some(prev) = tool_states.iter().find(|t| t.started) {
+                            let stop = json!({"type": "content_block_stop", "index": prev.block_index});
+                            yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
+                        }
+
+                        tool_states[idx].block_index = next_block_index;
+                        next_block_index += 1;
+                        tool_states[idx].started = true;
 
                         let block_start = json!({
                             "type": "content_block_start",
-                            "index": next_idx,
+                            "index": tool_states[idx].block_index,
                             "content_block": {
                                 "type": "tool_use",
-                                "id": tool_use_id,
-                                "name": name,
+                                "id": &tool_states[idx].tool_use_id,
+                                "name": &tool_states[idx].name,
                                 "input": {}
                             }
                         });
                         yield Ok(Event::default().event("content_block_start").data(block_start.to_string()));
                     }
 
-                    if *started {
-                        if let Some(ref f) = tc.function {
-                            if let Some(ref a) = f.arguments {
-                                if !a.is_empty() {
-                                    let delta = json!({
-                                        "type": "content_block_delta",
-                                        "index": block_idx,
-                                        "delta": {"type": "input_json_delta", "partial_json": a}
-                                    });
-                                    yield Ok(Event::default().event("content_block_delta").data(delta.to_string()));
-                                }
-                            }
-                        }
+                    // Emit args delta.
+                    if tool_states[idx].started && !delta_args.is_empty() {
+                        let block_idx = tool_states[idx].block_index;
+                        let delta = json!({
+                            "type": "content_block_delta",
+                            "index": block_idx,
+                            "delta": {"type": "input_json_delta", "partial_json": delta_args}
+                        });
+                        yield Ok(Event::default().event("content_block_delta").data(delta.to_string()));
                     }
                 }
             }
@@ -334,15 +348,16 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
                 finished = true;
                 let stop_reason = finish_reason_to_anthropic(finish);
 
-                // Close last open block
-                if tool_states.iter().any(|t| t.3) {
-                    // Close the last tool use block
-                    if let Some(last) = tool_states.iter().filter(|t| t.3).last() {
-                        let stop = json!({"type": "content_block_stop", "index": last.4});
-                        yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
-                    }
-                } else if text_block_started {
-                    let stop = json!({"type": "content_block_stop", "index": 0u32});
+                // Close text block if it's the only content and still open.
+                if text_block_started && tool_states.iter().all(|t| !t.started) {
+                    let stop = json!({"type": "content_block_stop", "index": current_block_index});
+                    yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
+                }
+
+                // Close the last open tool_use block (only one can be open at a time
+                // thanks to the close-previous-on-start logic above).
+                if let Some(t) = tool_states.iter().find(|t| t.started) {
+                    let stop = json!({"type": "content_block_stop", "index": t.block_index});
                     yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
                 }
 
@@ -369,15 +384,13 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
         // content blocks so the client isn't left waiting forever.
         if !finished {
             crate::plog!("[proxy/claude] stream ended without finish_reason — sending cleanup events");
-            if text_block_started {
-                let stop = json!({"type": "content_block_stop", "index": 0u32});
+            if text_block_started && tool_states.iter().all(|t| !t.started) {
+                let stop = json!({"type": "content_block_stop", "index": current_block_index});
                 yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
             }
-            for (_, _, _, started, block_idx) in &tool_states {
-                if *started {
-                    let stop = json!({"type": "content_block_stop", "index": block_idx});
-                    yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
-                }
+            if let Some(t) = tool_states.iter().find(|t| t.started) {
+                let stop = json!({"type": "content_block_stop", "index": t.block_index});
+                yield Ok(Event::default().event("content_block_stop").data(stop.to_string()));
             }
             let msg_delta = json!({
                 "type": "message_delta",
