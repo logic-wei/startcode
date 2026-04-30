@@ -204,6 +204,24 @@ async fn handle_stream(resp: reqwest::Response, model: String) -> Response {
             Event::default().event("response.created").data(created_event.to_string())
         );
 
+        // Send response.in_progress — required by the Responses API streaming spec.
+        // Without this event codex's UI stays in "waiting" state and doesn't render
+        // text deltas incrementally; it only updates when response.completed arrives.
+        let in_progress_event = json!({
+            "type": "response.in_progress",
+            "response": {
+                "id": resp_id,
+                "object": "response",
+                "created_at": created_at,
+                "status": "in_progress",
+                "model": model,
+                "output": []
+            }
+        });
+        yield Ok::<Event, Infallible>(
+            Event::default().event("response.in_progress").data(in_progress_event.to_string())
+        );
+
         // Stream chunks
         let chunk_stream = parse_chat_stream(resp);
         futures::pin_mut!(chunk_stream);
