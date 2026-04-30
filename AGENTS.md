@@ -32,7 +32,7 @@ startcode <client> [args]
 | `src/logger.rs` | File logger → `~/.config/startcode/proxy.log`; use `plog!()` macro |
 | `src/tui.rs` | ratatui first-run config form |
 | `src/launcher.rs` | Spawns client subprocess with protocol-specific env vars |
-| `src/proxy/mod.rs` | axum router; `POST /v1/responses` (codex), `POST /v1/messages` (claude), `ANY /` (health) |
+| `src/proxy/mod.rs` | axum router; `POST /v1/responses` and `POST /responses` (codex), `POST /v1/messages` (claude), `ANY /` (health) |
 | `src/proxy/convert.rs` | Shared Chat Completion types + `parse_chat_stream()` SSE parser |
 | `src/proxy/codex.rs` | Responses API ↔ Chat Completion conversion (non-streaming + SSE) |
 | `src/proxy/claude.rs` | Anthropic Messages API ↔ Chat Completion conversion (non-streaming + SSE) |
@@ -45,12 +45,33 @@ startcode <client> [args]
 - `model` from config always overrides whatever model name the client sends — set in `to_chat_request()` in both `codex.rs` and `claude.rs`.
 - Backend errors are logged via `plog!` and returned as-is to the client (status + body passthrough).
 
-## Environment variables injected per client
+## Client configuration details
 
-| Client | Variables set |
-|--------|--------------|
-| `codex` | `OPENAI_BASE_URL`, `OPENAI_API_KEY` |
-| `claude` | `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL` |
+### codex
+
+codex ignores `OPENAI_BASE_URL` / `OPENAI_API_KEY` env vars entirely. It uses a custom provider config via `-c` flags:
+
+| `-c` flag | Purpose |
+|-----------|--------|
+| `model_providers.startcode.name="startcode"` | Provider display name (must not be empty) |
+| `model_providers.startcode.base_url="http://127.0.0.1:{port}"` | Proxy URL — note: no `/v1` suffix; codex appends `/responses` to get the endpoint |
+| `model_providers.startcode.experimental_bearer_token="startcode-proxy"` | Dummy bearer token (proxy doesn't validate it) |
+| `model_provider="startcode"` | **Key flag**: selects our custom provider (without this, codex uses the built-in OpenAI provider) |
+| `model="{model}"` | Model name override |
+
+**Important**: `ModelProviderInfo` in codex has no `api_key` field. Use `experimental_bearer_token` for a literal token or `env_key` for an env-var-backed key.
+
+**Route quirk**: codex sends requests to `{base_url}/responses` (not `/v1/responses`), so the proxy registers both `/responses` and `/v1/responses`.
+
+### claude
+
+clauде uses standard environment variables:
+
+| Variable | Value |
+|----------|-------|
+| `ANTHROPIC_BASE_URL` | `http://127.0.0.1:{port}` |
+| `ANTHROPIC_AUTH_TOKEN` | `"startcode-proxy"` (dummy) |
+| `ANTHROPIC_MODEL` + all tier variants | configured model name |
 
 ## Known backend quirks (already handled)
 

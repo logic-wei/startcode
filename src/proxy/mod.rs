@@ -49,8 +49,10 @@ pub async fn start(config: Config) -> Result<u16> {
     let app = Router::new()
         // Health check — claude CLI sends HEAD / on startup
         .route("/", any(|| async { StatusCode::OK }))
-        // codex (OpenAI Responses API)
+        // codex (OpenAI Responses API) — codex appends /responses to base_url,
+        // so register both /v1/responses and /responses to handle either form.
         .route("/v1/responses", post(codex::handle))
+        .route("/responses", post(codex::handle))
         // claude (Anthropic Messages API)
         .route("/v1/messages", post(claude::handle))
         .fallback(handle_not_found)
