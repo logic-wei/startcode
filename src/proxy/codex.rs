@@ -54,6 +54,18 @@ pub async fn handle(State(state): State<AppState>, Json(req): Json<ResponsesRequ
         _ => 0,
     };
     crate::plog!("[proxy/codex] model={} stream={} input_items={}", original_model, streaming, input_len);
+    // Log full input for multi-turn debugging
+    if input_len > 3 {
+        if let Value::Array(ref items) = req.input {
+            for (i, item) in items.iter().enumerate() {
+                let t = item.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+                let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("?");
+                let content = item.get("content").map(|c| c.to_string()).unwrap_or_default();
+                crate::plog!("[proxy/codex]   input[{}] type={} role={} content={}",
+                    i, t, role, &content[..content.len().min(120)]);
+            }
+        }
+    }
     let chat_req = to_chat_request(&state.config.backend.model, req, streaming);
 
     let result = state
@@ -540,76 +552,89 @@ fn input_to_messages(input: Value) -> Vec<ChatMessage> {
             content: Some(Value::String(s)),
             ..Default::default()
         }],
-        Value::Array(items) => items
-            .into_iter()
-            .filter_map(|item| {
-                let obj = item.as_object()?;
-                let item_type = obj.get("type")?.as_str().unwrap_or("");
+        Value::Array(items) => {
+            let mut result: Vec<ChatMessage> = vec![];
+
+            for item in items {
+                let Some(obj) = item.as_object() else { continue };
+                let item_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
                 match item_type {
                     "message" => {
-                        let role = obj.get("role")?.as_str()?.to_string();
+                        let Some(raw_role) = obj.get("role").and_then(|v| v.as_str()) else { continue };
                         let raw_content = obj.get("content").cloned().unwrap_or(Value::Null);
-                        // For assistant messages, Chat Completion API expects plain string content,
-                        // not a content-part array. Responses API returns content as an array
-                        // (e.g. [{type:"output_text", text:"..."}]) which we must flatten here.
-                        let content = if role == "assistant" {
+
+                        // Map "developer" → "system" for backend compatibility.
+                        let role = if raw_role == "developer" { "system" } else { raw_role };
+
+                        // Flatten content arrays to a plain string for all non-user roles.
+                        // Chat Completion backends only support content arrays for "user".
+                        let content_opt = if role == "user" {
+                            let normalized = normalize_content_parts(raw_content);
+                            match normalized {
+                                Value::Null => None,
+                                v => Some(v),
+                            }
+                        } else {
                             let normalized = normalize_content_parts(raw_content);
                             let text = content_to_string(&Some(normalized));
-                            if text.is_empty() { Value::Null } else { Value::String(text) }
-                        } else {
-                            normalize_content_parts(raw_content)
+                            if text.is_empty() { None } else { Some(Value::String(text)) }
                         };
-                        let content_opt = match content {
-                            Value::Null => None,
-                            v => Some(v),
-                        };
-                        Some(ChatMessage {
-                            role,
+
+                        result.push(ChatMessage {
+                            role: role.to_string(),
                             content: content_opt,
                             ..Default::default()
-                        })
+                        });
                     }
-                    "function_call_output" => {
-                        let call_id = obj.get("call_id")?.as_str()?.to_string();
-                        let output = obj
-                            .get("output")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        Some(ChatMessage {
-                            role: "tool".to_string(),
-                            content: Some(Value::String(output)),
-                            tool_call_id: Some(call_id),
-                            ..Default::default()
-                        })
-                    }
-                    // function_call in input (assistant turn) → assistant message with tool_calls
                     "function_call" => {
-                        let call_id =
-                            obj.get("call_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let name =
-                            obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let arguments = obj
-                            .get("arguments")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        Some(ChatMessage {
+                        // A function_call item is the assistant invoking a tool. In Chat
+                        // Completion format this must live inside the assistant message, not
+                        // as a separate message. Merge into the preceding assistant message
+                        // when possible; otherwise create a new one.
+                        let call_id = obj.get("call_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let name    = obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let arguments = obj.get("arguments").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+                        let tool_call = super::convert::ToolCall {
+                            id: call_id,
+                            call_type: "function".to_string(),
+                            function: super::convert::FunctionCall { name, arguments },
+                        };
+
+                        // Try to merge with the last assistant message that doesn't already
+                        // have conflicting content (i.e., was not a tool-only message forced
+                        // from a previous iteration).
+                        if let Some(last) = result.last_mut() {
+                            if last.role == "assistant" {
+                                last.tool_calls.get_or_insert_with(Vec::new).push(tool_call);
+                                continue;
+                            }
+                        }
+                        // No preceding assistant message — create a standalone one.
+                        result.push(ChatMessage {
                             role: "assistant".to_string(),
                             content: None,
-                            tool_calls: Some(vec![super::convert::ToolCall {
-                                id: call_id,
-                                call_type: "function".to_string(),
-                                function: super::convert::FunctionCall { name, arguments },
-                            }]),
+                            tool_calls: Some(vec![tool_call]),
                             ..Default::default()
-                        })
+                        });
                     }
-                    _ => None,
+                    "function_call_output" => {
+                        let Some(call_id) = obj.get("call_id").and_then(|v| v.as_str()) else { continue };
+                        let output = obj.get("output").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        result.push(ChatMessage {
+                            role: "tool".to_string(),
+                            content: Some(Value::String(output)),
+                            tool_call_id: Some(call_id.to_string()),
+                            ..Default::default()
+                        });
+                    }
+                    _ => {}
                 }
-            })
-            .collect(),
+            }
+
+            result
+        }
         _ => vec![],
     }
 }

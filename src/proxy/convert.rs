@@ -250,10 +250,24 @@ pub fn parse_chat_stream(
                                     if data.trim() == "[DONE]" {
                                         return;
                                     }
-                                    if let Ok(parsed) = serde_json::from_str::<ChatChunk>(data) {
-                                        yield parsed;
-                                    } else if !data.trim().is_empty() {
-                                        crate::plog!("[proxy/stream] unparseable chunk: {}", data);
+                                    match serde_json::from_str::<ChatChunk>(data) {
+                                        Ok(parsed) => {
+                                            let content_preview = parsed.choices.first()
+                                                .and_then(|c| c.delta.content.as_deref())
+                                                .map(|s| &s[..s.len().min(40)])
+                                                .unwrap_or("");
+                                            let finish = parsed.choices.first()
+                                                .and_then(|c| c.finish_reason.as_deref())
+                                                .unwrap_or("");
+                                            if !content_preview.is_empty() || !finish.is_empty() {
+                                                crate::plog!("[proxy/stream] chunk content={:?} finish={:?}", content_preview, finish);
+                                            }
+                                            yield parsed;
+                                        }
+                                        Err(_) if !data.trim().is_empty() => {
+                                            crate::plog!("[proxy/stream] unparseable chunk: {}", data);
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
