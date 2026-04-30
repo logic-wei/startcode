@@ -48,7 +48,12 @@ pub struct ResponsesRequest {
 pub async fn handle(State(state): State<AppState>, Json(req): Json<ResponsesRequest>) -> Response {
     let streaming = req.stream.unwrap_or(false);
     let original_model = req.model.clone();
-    crate::plog!("[proxy/codex] model={} stream={}", original_model, streaming);
+    let input_len = match &req.input {
+        Value::Array(a) => a.len(),
+        Value::String(_) => 1,
+        _ => 0,
+    };
+    crate::plog!("[proxy/codex] model={} stream={} input_items={}", original_model, streaming, input_len);
     let chat_req = to_chat_request(&state.config.backend.model, req, streaming);
 
     let result = state
@@ -545,10 +550,23 @@ fn input_to_messages(input: Value) -> Vec<ChatMessage> {
                     "message" => {
                         let role = obj.get("role")?.as_str()?.to_string();
                         let raw_content = obj.get("content").cloned().unwrap_or(Value::Null);
-                        let content = normalize_content_parts(raw_content);
+                        // For assistant messages, Chat Completion API expects plain string content,
+                        // not a content-part array. Responses API returns content as an array
+                        // (e.g. [{type:"output_text", text:"..."}]) which we must flatten here.
+                        let content = if role == "assistant" {
+                            let normalized = normalize_content_parts(raw_content);
+                            let text = content_to_string(&Some(normalized));
+                            if text.is_empty() { Value::Null } else { Value::String(text) }
+                        } else {
+                            normalize_content_parts(raw_content)
+                        };
+                        let content_opt = match content {
+                            Value::Null => None,
+                            v => Some(v),
+                        };
                         Some(ChatMessage {
                             role,
-                            content: Some(content),
+                            content: content_opt,
                             ..Default::default()
                         })
                     }
