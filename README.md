@@ -29,7 +29,7 @@ codex / claude
 - **Tool/function calling** — tool calls converted in both directions
 - **Model override** — pin all requests to the model name your backend expects, regardless of what the client sends
 - **First-run TUI** — interactive terminal UI to configure your backend on first launch
-- **Log file** — all proxy activity logged to `~/.config/startcode/proxy.log`, never polluting the client's UI
+- **Optional logging** — pass `--log` / `-l` to write proxy activity to `~/.config/startcode/logs/proxy-<pid>.log`; each instance gets its own file, logging is off by default
 
 ### Prerequisites
 
@@ -54,6 +54,10 @@ cp target/release/startcode ~/.local/bin/
 # First run — opens a TUI to configure your backend
 startcode claude
 startcode codex
+
+# Enable proxy logging (written to ~/.config/startcode/logs/proxy-<pid>.log)
+startcode --log claude
+startcode --log codex
 
 # Open the configuration UI at any time
 startcode config
@@ -98,9 +102,17 @@ model    = "gpt-4o"                      # Overrides whatever model the client r
 
 ### Debugging
 
+Logging is disabled by default. Enable it with `--log` / `-l`:
+
 ```bash
-tail -f ~/.config/startcode/proxy.log
+startcode --log claude
+# Prints: [startcode] Log: /home/<user>/.config/startcode/logs/proxy-<pid>.log
+
+# Follow the log live
+tail -f ~/.config/startcode/logs/proxy-<pid>.log
 ```
+
+Each `startcode` instance writes to its own file (keyed by PID), so running multiple instances in parallel never mixes their logs.
 
 ### Supported Backends
 

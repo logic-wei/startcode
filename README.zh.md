@@ -29,7 +29,7 @@ codex / claude
 - **工具调用** — 双向转换 tool/function calling
 - **模型名覆盖** — 将所有请求中的模型名统一替换为后端支持的名称
 - **首次运行 TUI** — 首次启动时弹出终端交互界面配置后端
-- **日志文件** — 所有代理活动记录到 `~/.config/startcode/proxy.log`，不干扰客户端界面
+- **可选日志** — 传入 `--log` / `-l` 后，代理活动写入 `~/.config/startcode/logs/proxy-<pid>.log`；每个实例独立文件，默认关闭
 
 ## 前置条件
 
@@ -54,6 +54,10 @@ cp target/release/startcode ~/.local/bin/
 # 首次运行会弹出 TUI 配置界面
 startcode claude
 startcode codex
+
+# 启用代理日志（写入 ~/.config/startcode/logs/proxy-<pid>.log）
+startcode --log claude
+startcode --log codex
 
 # 随时打开配置界面
 startcode config
@@ -85,9 +89,17 @@ model    = "gpt-4o"                      # 覆盖客户端发送的模型名
 
 ## 调试
 
+日志默认关闭，使用 `--log` / `-l` 开启：
+
 ```bash
-tail -f ~/.config/startcode/proxy.log
+startcode --log claude
+# 打印：[startcode] Log: /home/<user>/.config/startcode/logs/proxy-<pid>.log
+
+# 实时跟踪日志
+tail -f ~/.config/startcode/logs/proxy-<pid>.log
 ```
+
+每个 `startcode` 实例都写入独立文件（按 PID 区分），并发启动多个实例时日志不会混淆。
 
 ## 支持的后端
 

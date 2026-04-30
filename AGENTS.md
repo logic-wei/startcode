@@ -16,8 +16,8 @@ No tests exist yet. Lint: `cargo clippy`.
 ## Architecture
 
 ```
-startcode <client> [args]
-  → logger::init()                 # opens ~/.config/startcode/proxy.log
+startcode [--log] <client> [args]
+  → logger::init()                 # only when --log; opens ~/.config/startcode/logs/proxy-<pid>.log
   → config::load() or tui::run()  # first-run TUI if no config
   → proxy::start(config)          # axum server on 127.0.0.1:0 (random port)
   → launcher::launch(client, port, model, args)  # injects env vars, spawns subprocess
@@ -29,7 +29,7 @@ startcode <client> [args]
 |------|------|
 | `src/main.rs` | CLI entry, clap subcommands (`codex`, `claude`, `config`) |
 | `src/config.rs` | `~/.config/startcode/config.toml` — `base_url`, `api_key`, `model` |
-| `src/logger.rs` | File logger → `~/.config/startcode/proxy.log`; use `plog!()` macro |
+| `src/logger.rs` | File logger → `~/.config/startcode/logs/proxy-<pid>.log`; only active when `--log` is passed; use `plog!()` macro |
 | `src/tui.rs` | ratatui first-run config form |
 | `src/launcher.rs` | Spawns client subprocess with protocol-specific env vars |
 | `src/proxy/mod.rs` | axum router; `POST /v1/responses` and `POST /responses` (codex), `POST /v1/messages` (claude), `ANY /` (health) |
@@ -39,7 +39,7 @@ startcode <client> [args]
 
 ## Conventions
 
-- **Logging**: Never use `eprintln!` inside proxy handlers. Use `crate::plog!("...")` — it writes to the log file without polluting the client's terminal UI.
+- **Logging**: Never use `eprintln!` inside proxy handlers. Use `crate::plog!("...")` — it writes to the log file without polluting the client's terminal UI. Note: logging is disabled by default; `plog!` is a no-op unless `--log` / `-l` was passed at startup.
 - **`eprintln!`** is reserved for `main.rs` user-facing messages only (proxy port, log path).
 - Config is loaded once in `run_client()` and cloned before passing to `proxy::start()` (which moves it).
 - `model` from config always overrides whatever model name the client sends — set in `to_chat_request()` in both `codex.rs` and `claude.rs`.
